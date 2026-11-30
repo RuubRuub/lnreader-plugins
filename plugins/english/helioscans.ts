@@ -22,7 +22,7 @@ class HelioScansPlugin implements Plugin.PluginBase {
   name = 'Helheim Scans';
   icon = 'src/en/helioscans/icon.png';
   site = 'https://helheimscans.net';
-  version = '2.0.0';
+  version = '2.0.1';
 
   private async getCheerio(url: string): Promise<CheerioAPI> {
     const res = await fetchApi(url);
@@ -78,12 +78,13 @@ class HelioScansPlugin implements Plugin.PluginBase {
         const card = $(el);
         if (card.attr('data-type') !== 'novel') return;
         if (status && card.attr('data-status') !== status) return;
-        const path = card.attr('href');
+        const href = card.attr('href');
         const name = card.find('h2').text().trim();
-        if (!path || !name) return;
+        if (!href || !name) return;
         novels.push({
           name,
-          path,
+          // helioscans.com path format, so saved novels are recognized.
+          path: '/series' + href + '/',
           cover: card.find('img').attr('data-src') || defaultCover,
         });
       });
@@ -117,7 +118,7 @@ class HelioScansPlugin implements Plugin.PluginBase {
   }
 
   async parseNovel(novelPath: string): Promise<Plugin.SourceNovel> {
-    const $ = await this.getCheerio(this.site + novelPath);
+    const $ = await this.getCheerio(this.resolveUrl(novelPath));
 
     const novel: Plugin.SourceNovel = {
       path: novelPath,
@@ -224,7 +225,9 @@ class HelioScansPlugin implements Plugin.PluginBase {
       .join('');
   }
 
-  resolveUrl = (path: string) => this.site + path;
+  // The site has no /series/<slug>/ pages, novels are at /<slug>.
+  resolveUrl = (path: string) =>
+    this.site + path.replace(/^\/series\/([^/]+)\/?$/, '/$1');
 
   filters = {
     genre: {
