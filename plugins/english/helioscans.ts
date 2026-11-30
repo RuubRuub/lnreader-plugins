@@ -5,7 +5,7 @@ import { CheerioAPI, load as loadCheerio } from 'cheerio';
 import { defaultCover } from '@libs/defaultCover';
 import { NovelStatus } from '@libs/novelStatus';
 
-// The whole site sits behind a Cloudflare managed challenge. Opening the
+// The site can sit behind a Cloudflare managed challenge. Opening the
 // source in the app's WebView solves it once; the cf_clearance cookie is then
 // shared with fetchApi. The cookie is only accepted together with the
 // WebView's User-Agent, so no custom User-Agent header is sent here.
@@ -15,27 +15,14 @@ const CHALLENGE_TITLES = [
   'un instant...',
 ];
 
-const MONTHS: Record<string, string> = {
-  jan: '01',
-  feb: '02',
-  mar: '03',
-  apr: '04',
-  may: '05',
-  jun: '06',
-  jul: '07',
-  aug: '08',
-  sep: '09',
-  oct: '10',
-  nov: '11',
-  dec: '12',
-};
-
 class HelioScansPlugin implements Plugin.PluginBase {
+  // Formerly Helio Scans (helioscans.com). The id stays the same because the
+  // app links library entries to it.
   id = 'helioscans';
-  name = 'Helio Scans';
+  name = 'Helheim Scans';
   icon = 'src/en/helioscans/icon.png';
-  site = 'https://helioscans.com';
-  version = '1.0.0';
+  site = 'https://helheimscans.net';
+  version = '2.0.0';
 
   private async getCheerio(url: string): Promise<CheerioAPI> {
     const res = await fetchApi(url);
@@ -56,50 +43,57 @@ class HelioScansPlugin implements Plugin.PluginBase {
     return $;
   }
 
-  // The site ships every series on /series/ in one page and filters it in
-  // the browser (?q= and ?genre= are ignored by the server), so search and
-  // filters are applied here to the full list.
-  private async fetchSeries(
-    matches?: (name: string, genres: string[], status: string) => boolean,
-  ): Promise<Plugin.NovelItem[]> {
-    const $ = await this.getCheerio(this.site + '/series/');
-    const novels: Plugin.NovelItem[] = [];
-    $('#searched_series_page > button').each((_, el) => {
-      const card = $(el);
-      if (card.attr('data-type') && card.attr('data-type') !== 'novel') return;
-      const path = card.find('a[href^="/series/"]').first().attr('href');
-      const name = (card.attr('title') || card.find('h3').text()).trim();
-      if (!path || !name) return;
-
-      let genres: string[] = [];
-      try {
-        genres = JSON.parse(card.attr('tags') || '[]');
-      } catch {
-        genres = [];
-      }
-      const status = card.attr('data-status') || '';
-      if (
-        matches &&
-        !matches(
-          name.toLowerCase(),
-          genres.map(g => g.toLowerCase()),
-          status.toLowerCase(),
-        )
-      ) {
-        return;
-      }
-
-      const style = card.find('[style*="background-image"]').attr('style');
-      novels.push({ name, path, cover: this.coverFromStyle(style) });
-    });
-    return novels;
+  private async getJson<T>(url: string): Promise<T> {
+    const res = await fetchApi(url);
+    const body = await res.text();
+    try {
+      if (res.ok) return JSON.parse(body) as T;
+    } catch {
+      // Not JSON: most likely a Cloudflare challenge page, reported below.
+    }
+    throw new Error(
+      'Could not load data (' + res.status + '), try to open in webview.',
+    );
   }
 
-  // Covers are wsrv.nl thumbnails (&w=300); drop the width to get the full image.
-  private coverFromStyle(style?: string): string {
-    const match = style?.match(/url\(['"]?([^'")]+)['"]?\)/);
-    if (!match) return defaultCover;
-    return match[1].replace(/&amp;/g, '&').replace(/&w=\d+$/, '');
+  // The server has no filter for paused or dropped, so status is applied here.
+  // All pages are fetched at once: a page left empty by the status filter would
+  // make the app stop paging.
+  private async fetchSeries(
+    query = '',
+    status = '',
+  ): Promise<Plugin.NovelItem[]> {
+    const novels: Plugin.NovelItem[] = [];
+    let offset = 0;
+    let hasMore = true;
+    while (hasMore) {
+      const data = await this.getJson<{
+        html: string;
+        has_more: boolean;
+        next_offset?: number;
+      }>(this.site + '/?_ajax=search' + query + '&offset=' + offset);
+      const $ = loadCheerio(data.html);
+      const cards = $('a[data-type]');
+      cards.each((_, el) => {
+        const card = $(el);
+        if (card.attr('data-type') !== 'novel') return;
+        if (status && card.attr('data-status') !== status) return;
+        const path = card.attr('href');
+        const name = card.find('h2').text().trim();
+        if (!path || !name) return;
+        novels.push({
+          name,
+          path,
+          cover: card.find('img').attr('data-src') || defaultCover,
+        });
+      });
+      const next = data.next_offset ?? offset + cards.length;
+      // shortcut: stops at offset 1000 (site has 68 novels) in case the server
+      // keeps repeating pages, raise it if the site ever lists more.
+      hasMore = data.has_more && next > offset && next < 1000;
+      offset = next;
+    }
+    return novels;
   }
 
   async popularNovels(
@@ -108,12 +102,9 @@ class HelioScansPlugin implements Plugin.PluginBase {
   ): Promise<Plugin.NovelItem[]> {
     if (pageNo > 1) return [];
     const genre = filters?.genre?.value || '';
-    const status = filters?.status?.value || '';
-    if (!genre && !status) return this.fetchSeries();
     return this.fetchSeries(
-      (_, genres, novelStatus) =>
-        (!genre || genres.includes(genre)) &&
-        (!status || novelStatus === status),
+      genre ? '&tag[]=' + encodeURIComponent(genre) : '',
+      filters?.status?.value || '',
     );
   }
 
@@ -122,8 +113,7 @@ class HelioScansPlugin implements Plugin.PluginBase {
     pageNo: number,
   ): Promise<Plugin.NovelItem[]> {
     if (pageNo > 1) return [];
-    const term = searchTerm.trim().toLowerCase();
-    return this.fetchSeries(name => name.includes(term));
+    return this.fetchSeries('&q=' + encodeURIComponent(searchTerm.trim()));
   }
 
   async parseNovel(novelPath: string): Promise<Plugin.SourceNovel> {
@@ -135,44 +125,59 @@ class HelioScansPlugin implements Plugin.PluginBase {
       cover: $('meta[property="og:image"]').attr('content') || defaultCover,
     };
 
-    const summary = $('#expand_content p').first();
-    summary.find('br').replaceWith('\n');
-    novel.summary = summary.text().trim();
+    novel.summary = $('#series-desc').text().trim();
 
-    novel.genres = $('h1')
-      .first()
-      .parent()
-      .find('a[href^="/series/?genre="]')
+    novel.genres = $('.l2-tagline a')
       .map((_, el) => $(el).text().trim())
       .get()
       .join(',');
 
-    // Author/Type/Status are label + value boxes next to each other.
-    const info = (label: string) => {
-      const box = $('div.font-medium')
-        .filter((_, el) => $(el).text().trim() === label)
-        .first()
-        .next();
-      return box.text().trim();
-    };
-    const author = info('Author');
+    // "By N/A, N/A" (author, artist)
+    const author = $('.l2-by')
+      .text()
+      .trim()
+      .replace(/^By\s+/, '')
+      .split(',')[0]
+      .trim();
     if (author && author !== 'N/A') novel.author = author;
-    novel.status = this.parseStatus(info('Status'));
+    // "Novel · Fantasy · Ongoing"
+    novel.status = this.parseStatus(
+      $('.l2-meta span').first().text().split('·').pop()!.trim(),
+    );
 
-    // Chapters are listed newest first. Early access chapters carry a coin
-    // badge and can only be read after buying them, so they are left out.
+    const list = $('#chapters-list');
+    const seriesUid = list.attr('data-series-uid');
+    const seriesSlug = list.attr('data-series-slug');
+    if (!seriesUid || !seriesSlug) {
+      throw new Error('Chapter list not found, try to open in webview.');
+    }
+    const data = await this.getJson<{ success: boolean; rows_html: string }>(
+      this.site +
+        '/?_chapters_html=1&series_uid=' +
+        encodeURIComponent(seriesUid) +
+        '&series_slug=' +
+        encodeURIComponent(seriesSlug),
+    );
+    if (!data.success) throw new Error('Could not load the chapter list.');
+
+    // Chapters are listed newest first. Locked chapters can only be read after
+    // buying them, so they are left out.
+    const $rows = loadCheerio(data.rows_html);
     const chapters: Plugin.ChapterItem[] = [];
-    $('#chapters_panel a[href^="/chapter/"]').each((_, el) => {
-      const link = $(el);
-      if (link.find('img[alt="Coin"]').length) return;
-      const name = (link.attr('title') || link.find('span').first().text())
-        .trim()
-        .replace(/\s+/g, ' ');
+    $rows('.chapter-row[data-ch-uid]').each((_, el) => {
+      const row = $rows(el);
+      if (row.attr('data-ch-locked') === '1') return;
+      const name = (row.attr('data-ch-label') || '').trim();
       const numberMatch = name.match(/(\d+(?:\.\d+)?)/);
+      const date = Number(row.attr('data-ch-date'));
       chapters.push({
         name,
-        path: link.attr('href')!,
-        releaseTime: this.parseDate(link.attr('d')),
+        // helioscans.com path format. The site redirects it to the new URL;
+        // keeping it preserves read progress and downloads in the app.
+        path: `/chapter/${seriesUid}-${row.attr('data-ch-uid')}/`,
+        releaseTime: date
+          ? new Date(date * 1000).toISOString().slice(0, 10)
+          : null,
         chapterNumber: numberMatch ? parseFloat(numberMatch[1]) : undefined,
       });
     });
@@ -197,32 +202,26 @@ class HelioScansPlugin implements Plugin.PluginBase {
     }
   }
 
-  // "Sep 16, 2026" -> "2026-09-16"
-  private parseDate(date?: string): string | null {
-    const match = date?.match(/^([A-Za-z]{3})[a-z]*\s+(\d{1,2}),\s*(\d{4})$/);
-    if (!match) return date || null;
-    const month = MONTHS[match[1].toLowerCase()];
-    if (!month) return date || null;
-    return `${match[3]}-${month}-${match[2].padStart(2, '0')}`;
-  }
-
   async parseChapter(chapterPath: string): Promise<string> {
     const $ = await this.getCheerio(this.site + chapterPath);
-    const content = $('#pages .novel-reader');
+    const content = $('#strip-reader .prose-note');
     if (!content.length) {
-      if ($('body').text().toLowerCase().includes('early access chapter')) {
-        throw new Error('This is a paid early access chapter.');
+      if ($('body').text().toLowerCase().includes('this chapter is locked')) {
+        throw new Error('This is a paid chapter.');
       }
       throw new Error('Chapter content not found, try to open in webview.');
     }
 
-    // Images are lazy loaded: the real file is referenced by its uid.
-    content.find('img[uid]').each((_, el) => {
+    // Lazy loaded images keep the real URL in data-src.
+    content.find('img[data-src]').each((_, el) => {
       const img = $(el);
-      img.attr('src', 'https://cdn.meowing.org/uploads/' + img.attr('uid'));
+      img.attr('src', img.attr('data-src')!);
     });
     content.find('script, style').remove();
-    return content.html() || '';
+    return content
+      .map((_, el) => $(el).html() || '')
+      .get()
+      .join('');
   }
 
   resolveUrl = (path: string) => this.site + path;
@@ -239,7 +238,6 @@ class HelioScansPlugin implements Plugin.PluginBase {
         { label: 'Apocalypse', value: 'apocalypse' },
         { label: 'Dark', value: 'dark' },
         { label: 'Demons', value: 'demons' },
-        { label: 'Drama', value: 'drama' },
         { label: 'Dungeon', value: 'dungeon' },
         { label: 'Fantasy', value: 'fantasy' },
         { label: 'Game', value: 'game' },
@@ -250,15 +248,17 @@ class HelioScansPlugin implements Plugin.PluginBase {
         { label: 'Hunter', value: 'hunter' },
         { label: 'Magic', value: 'magic' },
         { label: 'Monsters', value: 'monsters' },
+        { label: 'Murim', value: 'murim' },
         { label: 'Necromancer', value: 'necromancer' },
         { label: 'Necromancy', value: 'necromancy' },
-        { label: 'Noble', value: 'noble' },
         { label: 'Overpowered', value: 'overpowered' },
+        { label: 'Overpowered MC', value: 'overpowered mc' },
         { label: 'Rebirth', value: 'rebirth' },
         { label: 'Regression', value: 'regression' },
         { label: 'Reincarnation', value: 'reincarnation' },
         { label: 'Revenge', value: 'revenge' },
         { label: 'Swordmaster', value: 'swordmaster' },
+        { label: 'Swordsman', value: 'swordsman' },
         { label: 'System', value: 'system' },
         { label: 'Tower', value: 'tower' },
         { label: 'Transmigration', value: 'transmigration' },
