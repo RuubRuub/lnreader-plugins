@@ -22,7 +22,7 @@ class HelioScansPlugin implements Plugin.PluginBase {
   name = 'Helheim Scans';
   icon = 'src/en/helioscans/icon.png';
   site = 'https://helheimscans.net';
-  version = '2.0.1';
+  version = '2.1.0';
 
   private async getCheerio(url: string): Promise<CheerioAPI> {
     const res = await fetchApi(url);
@@ -97,10 +97,42 @@ class HelioScansPlugin implements Plugin.PluginBase {
     return novels;
   }
 
+  // The site's "Recently Updated" list, newest chapter first. It cannot be
+  // filtered, and pages past the end are empty, which stops the app's paging.
+  // The home page widget (?_ajax=recent-chapters) has the same list, but goes
+  // blank if the user hides it in the WebView.
+  private async fetchLatest(pageNo: number): Promise<Plugin.NovelItem[]> {
+    const $ = await this.getCheerio(
+      this.site + '/recently-updated?page=' + pageNo,
+    );
+    if (!$('#recent-updated-section').length) {
+      throw new Error('Latest list not found, try to open in webview.');
+    }
+    const novels: Plugin.NovelItem[] = [];
+    $('.rc-card').each((_, el) => {
+      const card = $(el);
+      const link = card.find('a.rc-title-link');
+      const href = link.attr('href');
+      const name = link.text().trim();
+      if (!href || !name) return;
+      novels.push({
+        name,
+        // Same path format as fetchSeries, so saved novels are recognized.
+        path: '/series' + href + '/',
+        cover: card.find('.rc-cover img').attr('data-src') || defaultCover,
+      });
+    });
+    return novels;
+  }
+
   async popularNovels(
     pageNo: number,
-    { filters }: Plugin.PopularNovelsOptions<typeof this.filters>,
+    {
+      showLatestNovels,
+      filters,
+    }: Plugin.PopularNovelsOptions<typeof this.filters>,
   ): Promise<Plugin.NovelItem[]> {
+    if (showLatestNovels) return this.fetchLatest(pageNo);
     if (pageNo > 1) return [];
     const genre = filters?.genre?.value || '';
     return this.fetchSeries(
